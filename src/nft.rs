@@ -1,7 +1,7 @@
 //! gelu's view of the kernel's nf_tables, spoken directly over netlink (no `nft` binary):
 //! atomic apply, backup/restore, counter readout, and listing of everyone's base chains.
 
-use crate::compile::{self, Field, LEGACY_STATS, STAT_SETS, STATS, TABLE};
+use crate::compile::{self, CAGE, Field, LEGACY_STATS, LIVE, LIVE_SETS, STAT_SETS, STATS, StatSet, TABLE};
 use crate::encode::{self, ANON_SET, NFPROTO_INET, abi::*};
 use crate::existing::BaseChain;
 use crate::model::Config;
@@ -24,7 +24,7 @@ impl std::ops::AddAssign for Counter {
 }
 
 /// The counter inside an expression ({name, data}), if it is one.
-fn counter_of(expr: &[u8]) -> Option<Counter> {
+pub fn counter_of(expr: &[u8]) -> Option<Counter> {
     if get_str(expr, EXPR_NAME)? != "counter" {
         return None;
     }
@@ -46,7 +46,12 @@ fn tables() -> Result<Vec<(u8, String)>, NlError> {
     Ok(t.iter().filter_map(|(f, a)| Some((*f, get_str(a, TABLE_NAME)?))).collect())
 }
 
-/// Which of our tables are loaded. Err if we can't ask (not root).
+/// Is one of our tables loaded? Err if we can't ask (not root).
+pub fn loaded(table: &str) -> Result<bool, NlError> {
+    Ok(tables()?.iter().any(|(f, n)| *f == NFPROTO_INET && n == table))
+}
+
+/// (filter, stats) tables loaded? Err if we can't ask (not root).
 pub fn loaded_tables() -> Result<(bool, bool)> {
     let t = tables()?;
     let has = |name: &str| t.iter().any(|(f, n)| *f == NFPROTO_INET && n == name);
@@ -184,7 +189,7 @@ fn base_chain(family: u8, a: &[u8]) -> Option<BaseChain> {
     };
     let table = get_str(a, CHAIN_TABLE)?;
     Some(BaseChain {
-        ours: family == NFPROTO_INET && [TABLE, STATS, LEGACY_STATS].contains(&table.as_str()),
+        ours: family == NFPROTO_INET && [TABLE, STATS, LEGACY_STATS, CAGE, LIVE].contains(&table.as_str()),
         family: fam.into(),
         table,
         name: get_str(a, CHAIN_NAME)?,
@@ -196,7 +201,7 @@ fn base_chain(family: u8, a: &[u8]) -> Option<BaseChain> {
 }
 
 /// Raw elements of a set.
-fn elements(table: &str, set: &str) -> Result<Vec<Vec<u8>>, NlError> {
+pub fn elements(table: &str, set: &str) -> Result<Vec<Vec<u8>>, NlError> {
     let mut a = Attrs::default();
     a.str(ELEMS_TABLE, table);
     a.str(ELEMS_SET, set);
@@ -211,8 +216,8 @@ fn decode_key(fields: &[Field], mut key: &[u8]) -> Option<Vec<String>> {
         let v = key.get(..f.len())?;
         parts.push(match f {
             Field::Iif | Field::Oif => cstr(v),
-            Field::Saddr(false) | Field::Daddr(false) => Ipv4Addr::from(<[u8; 4]>::try_from(v).ok()?).to_string(),
-            Field::Saddr(true) | Field::Daddr(true) => Ipv6Addr::from(<[u8; 16]>::try_from(v).ok()?).to_string(),
+            Field::Saddr(false) | Field::Daddr(false) | Field::SaddrNet(false) | Field::DaddrNet(false) => Ipv4Addr::from(<[u8; 4]>::try_from(v).ok()?).to_string(),
+            Field::Saddr(true) | Field::Daddr(true) | Field::SaddrNet(true) | Field::DaddrNet(true) => Ipv6Addr::from(<[u8; 16]>::try_from(v).ok()?).to_string(),
             Field::Sport | Field::Dport => u16::from_be_bytes(v.try_into().ok()?).to_string(),
             Field::L4proto => match v[0] {
                 6 => "tcp".into(),
@@ -229,7 +234,28 @@ fn decode_key(fields: &[Field], mut key: &[u8]) -> Option<Vec<String>> {
 /// Elements of a counter set in the stats table: (key parts, counter).
 pub fn set_elems(set: &str) -> Result<Vec<(Vec<String>, Counter)>> {
     let Some(def) = STAT_SETS.iter().find(|s| s.name == set) else { bail!("unknown counter set {set}") };
-    let elems = elements(STATS, set)?;
+    counter_elems(STATS, def)
+}
+
+/// Counters behind the Live screen, by set name.
+pub fn live_elems(set: &str) -> Result<Vec<(Vec<String>, Counter)>> {
+    let Some(def) = LIVE_SETS.iter().find(|s| s.name == set) else { bail!("unknown live set {set}") };
+    counter_elems(LIVE, def)
+}
+
+/// Starts counting for the Live screen. Returns false if it was already running.
+pub fn start_live() -> Result<bool> {
+    if loaded(LIVE)? {
+        return Ok(false);
+    }
+    let mut b = Batch::default();
+    encode::live(&mut b);
+    b.commit().context("starting live counters")?;
+    Ok(true)
+}
+
+fn counter_elems(table: &str, def: &StatSet) -> Result<Vec<(Vec<String>, Counter)>> {
+    let elems = elements(table, def.name)?;
     Ok(elems
         .iter()
         .filter_map(|e| {
@@ -239,22 +265,23 @@ pub fn set_elems(set: &str) -> Result<Vec<(Vec<String>, Counter)>> {
         .collect())
 }
 
-/// Per-rule hit counters from `inet gelu`, keyed by the comment text (`gelu:<id>`).
-pub fn rule_counters() -> Result<HashMap<String, Counter>> {
-    if !loaded_tables()?.0 {
-        bail!("table inet {TABLE} is not loaded");
+/// Per-rule hit counters of one table, keyed by the comment text (`gelu:<id>`).
+/// Rules sharing a comment are added up.
+pub fn rule_counters(table: &str) -> Result<HashMap<String, Counter>> {
+    if !loaded(table)? {
+        bail!("table inet {table} is not loaded");
     }
     let mut filter = Attrs::default();
-    filter.str(RULE_TABLE, TABLE);
-    let mut m = HashMap::new();
+    filter.str(RULE_TABLE, table);
+    let mut m: HashMap<String, Counter> = HashMap::new();
     for (family, r) in dump(GETRULE, NFPROTO_INET, "reading rule counters", &filter)? {
         // Older kernels ignore the filter.
-        if family != NFPROTO_INET || get_str(&r, RULE_TABLE).as_deref() != Some(TABLE) {
+        if family != NFPROTO_INET || get_str(&r, RULE_TABLE).as_deref() != Some(table) {
             continue;
         }
         let Some(comment) = get(&r, RULE_USERDATA).and_then(comment) else { continue };
         let c = parse(get(&r, RULE_EXPRESSIONS).unwrap_or_default()).find_map(|(_, e)| counter_of(e));
-        m.insert(comment, c.unwrap_or_default());
+        *m.entry(comment).or_default() += c.unwrap_or_default();
     }
     Ok(m)
 }

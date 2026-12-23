@@ -22,6 +22,7 @@ pub mod abi {
     pub const GETSET: u16 = 10;
     pub const NEWSETELEM: u16 = 12;
     pub const GETSETELEM: u16 = 13;
+    pub const DELSETELEM: u16 = 14;
 
     pub const LIST_ELEM: u16 = 1;
     pub const TABLE_NAME: u16 = 1;
@@ -58,6 +59,7 @@ pub mod abi {
     pub const SET_ID: u16 = 10;
     pub const SET_TIMEOUT: u16 = 11;
     pub const SET_USERDATA: u16 = 13;
+    pub const SET_EXPR: u16 = 17;
 
     pub const ELEMS_TABLE: u16 = 1;
     pub const ELEMS_SET: u16 = 2;
@@ -65,6 +67,8 @@ pub mod abi {
     pub const ELEMS_SET_ID: u16 = 4;
     pub const ELEM_KEY: u16 = 1;
     pub const ELEM_FLAGS: u16 = 3;
+    pub const ELEM_TIMEOUT: u16 = 4;
+    pub const ELEM_EXPIRATION: u16 = 5;
     pub const ELEM_EXPR: u16 = 7;
 }
 use abi::*;
@@ -91,8 +95,8 @@ pub fn hook_num(hook: &str) -> u32 {
 /// `nft list ruleset` print our sets, and must not change for sets already loaded.
 fn datatype(f: Field) -> u32 {
     match f {
-        Field::Saddr(false) | Field::Daddr(false) => 7,
-        Field::Saddr(true) | Field::Daddr(true) => 8,
+        Field::Saddr(false) | Field::Daddr(false) | Field::SaddrNet(false) | Field::DaddrNet(false) => 7,
+        Field::Saddr(true) | Field::Daddr(true) | Field::SaddrNet(true) | Field::DaddrNet(true) => 8,
         Field::L4proto => 12,
         Field::Sport | Field::Dport => 13,
         Field::CtDirection => 27,
@@ -247,6 +251,12 @@ impl RuleEnc<'_> {
         }
     }
 
+    fn require_family_of(&mut self, f: Field) {
+        if let Field::Saddr(v6) | Field::Daddr(v6) | Field::SaddrNet(v6) | Field::DaddrNet(v6) = f {
+            self.require_family(v6);
+        }
+    }
+
     fn load(&mut self, f: Field, reg: u32) {
         const NETWORK: u32 = 1;
         const TRANSPORT: u32 = 2;
@@ -256,6 +266,11 @@ impl RuleEnc<'_> {
             Field::L4proto => self.meta(16, reg),
             Field::Saddr(v6) => self.payload(NETWORK, if v6 { 8 } else { 12 }, f.len(), reg),
             Field::Daddr(v6) => self.payload(NETWORK, if v6 { 24 } else { 16 }, f.len(), reg),
+            Field::SaddrNet(v6) | Field::DaddrNet(v6) => {
+                assert_eq!(reg, REG, "networks are only used as single keys");
+                self.load(if matches!(f, Field::SaddrNet(_)) { Field::Saddr(v6) } else { Field::Daddr(v6) }, reg);
+                self.mask(&if v6 { [[0xff; 8], [0; 8]].concat() } else { vec![0xff, 0xff, 0xff, 0] });
+            }
             Field::Sport | Field::Icmpv6Type => self.payload(TRANSPORT, 0, f.len(), reg),
             Field::Dport => self.payload(TRANSPORT, 2, f.len(), reg),
             Field::CtDirection => self.ct(1, reg),
@@ -270,9 +285,7 @@ impl RuleEnc<'_> {
     }
 
     fn matches(&mut self, field: Field, neg: bool, items: &[Item]) {
-        if let Field::Saddr(v6) | Field::Daddr(v6) = field {
-            self.require_family(v6);
-        }
+        self.require_family_of(field);
         self.load(field, REG);
         let op = if neg { NEQ } else { EQ };
         let iface = matches!(field, Field::Iif | Field::Oif);
@@ -337,6 +350,20 @@ impl RuleEnc<'_> {
     fn add(&mut self, e: &Expr) {
         match e {
             Expr::Match { field, neg, items } => self.matches(*field, *neg, items),
+            Expr::InSet { field, set } => {
+                self.require_family_of(*field);
+                self.load(*field, REG);
+                self.expr("lookup", |a| {
+                    a.str(LOOKUP_SET, set);
+                    a.u32(2, REG);
+                });
+            }
+            Expr::TcpSyn => {
+                const TRANSPORT: u32 = 2;
+                self.payload(TRANSPORT, 13, 1, REG);
+                self.mask(&[0x12]); // SYN 0x02 | ACK 0x10
+                self.cmp(EQ, &[0x02]);
+            }
             Expr::CtEstablished => {
                 // State bits: established = 2, related = 4; a host-endian word.
                 self.ct(0, REG);
@@ -358,9 +385,7 @@ impl RuleEnc<'_> {
             Expr::Nat { dnat, target } => self.nat(*dnat, target),
             Expr::Update { set, key } => {
                 for f in key {
-                    if let Field::Saddr(v6) | Field::Daddr(v6) = f {
-                        self.require_family(*v6);
-                    }
+                    self.require_family_of(*f);
                 }
                 let mut reg = REG;
                 for f in key {
@@ -458,16 +483,13 @@ pub fn chains(b: &mut Batch, table: &str, chains: &[KChain]) {
     }
 }
 
-/// Creates the counting table, or refreshes its rules while keeping the counters.
-pub fn stats(b: &mut Batch) {
-    // Earlier releases used `gelu_stats` with an incompatible layout: drop it.
-    add_table(b, LEGACY_STATS);
-    del_table(b, LEGACY_STATS);
-    add_table(b, STATS);
-    for s in &STAT_SETS {
+/// Creates a counting table, or refreshes its rules while keeping the counters.
+fn counting_table(b: &mut Batch, table: &str, sets: &[StatSet], all: &[KChain]) {
+    add_table(b, table);
+    for s in sets {
         let id = b.new_set_id();
         b.push(NEWSET, NLM_F_CREATE, NFPROTO_INET, format!("creating counter set {}", s.name), |a| {
-            a.str(SET_TABLE, STATS);
+            a.str(SET_TABLE, table);
             a.str(SET_NAME, s.name);
             a.u32(SET_FLAGS, SET_F_EVAL | if s.timeout_ms.is_some() { SET_F_TIMEOUT } else { 0 });
             // Concatenated types are packed 6 bits each.
@@ -480,17 +502,71 @@ pub fn stats(b: &mut Batch) {
             a.nest(SET_DESC, |d| d.u32(1, s.size));
         });
     }
-    let all = stats_chains();
+    replace_rules(b, table, all);
+}
+
+/// Creates the chains if needed and swaps in their rules.
+fn replace_rules(b: &mut Batch, table: &str, all: &[KChain]) {
     // Chains must exist before they can be flushed.
     let empty: Vec<_> = all.iter().map(|c| KChain { rules: vec![], ..c.clone() }).collect();
-    chains(b, STATS, &empty);
-    for c in &all {
+    chains(b, table, &empty);
+    for c in all {
         b.push(DELRULE, 0, NFPROTO_INET, format!("flushing chain {}", c.name), |a| {
-            a.str(RULE_TABLE, STATS);
+            a.str(RULE_TABLE, table);
             a.str(RULE_CHAIN, c.name);
         });
     }
-    chains(b, STATS, &all);
+    chains(b, table, all);
+}
+
+pub fn stats(b: &mut Batch) {
+    // Earlier releases used `gelu_stats` with an incompatible layout: drop it.
+    add_table(b, LEGACY_STATS);
+    del_table(b, LEGACY_STATS);
+    counting_table(b, STATS, &STAT_SETS, &stats_chains());
+}
+
+pub fn live(b: &mut Batch) {
+    counting_table(b, LIVE, &LIVE_SETS, &live_chains());
+}
+
+/// The cage table: sets whose elements each have their own timeout and drop counter.
+pub fn cage(b: &mut Batch) {
+    add_table(b, CAGE);
+    for (name, v6, _) in CAGE_SETS {
+        let id = b.new_set_id();
+        b.push(NEWSET, NLM_F_CREATE, NFPROTO_INET, format!("creating set {name}"), |a| {
+            a.str(SET_TABLE, CAGE);
+            a.str(SET_NAME, name);
+            a.u32(SET_FLAGS, SET_F_TIMEOUT);
+            a.u32(SET_KEY_TYPE, datatype(Field::Saddr(v6)));
+            a.u32(SET_KEY_LEN, Field::Saddr(v6).len() as u32);
+            a.u32(SET_ID, id);
+            // Per-element counters; kernels before 5.7 ignore this and just don't count.
+            a.nest(SET_EXPR, |x| {
+                x.str(EXPR_NAME, "counter");
+                x.nest(EXPR_DATA, |_| {});
+            });
+        });
+    }
+    replace_rules(b, CAGE, &cage_chains());
+}
+
+/// Adds an address to a cage set, or removes it.
+pub fn cage_element(b: &mut Batch, set: &str, key: &[u8], timeout_ms: Option<u64>) {
+    let (ty, flags) = if timeout_ms.is_some() { (NEWSETELEM, NLM_F_CREATE) } else { (DELSETELEM, 0) };
+    b.push(ty, flags, NFPROTO_INET, "updating the cage", |a| {
+        a.str(ELEMS_TABLE, CAGE);
+        a.str(ELEMS_SET, set);
+        a.nest(ELEMS_LIST, |l| {
+            l.nest(LIST_ELEM, |e| {
+                data(e, ELEM_KEY, key);
+                if let Some(ms) = timeout_ms {
+                    e.u64(ELEM_TIMEOUT, ms);
+                }
+            });
+        });
+    });
 }
 
 #[cfg(test)]

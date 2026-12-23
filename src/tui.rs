@@ -16,7 +16,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use sys::{human_bytes, human_count};
 
-const TABS: [&str; 7] = ["1 Interfaces", "2 Traffic", "3 Ports", "4 Rules", "5 NAT", "6 Connections", "7 Existing"];
+/// In screen order. Each starts with its key; the tab's index is `key - 1`, and Live is last.
+const TABS: [&str; 8] = ["0 Live", "1 Interfaces", "2 Traffic", "3 Ports", "4 Rules", "5 NAT", "6 Connections", "7 Existing"];
+const LIVE: usize = 7;
 const EXISTING: usize = 6;
 const CONNS: usize = 5;
 type ConvKey = (String, String, String, u16);
@@ -28,6 +30,7 @@ pub fn run(path: PathBuf, interval: Duration) -> Result<()> {
     let mut term = ratatui::init();
     let res = app.run(&mut term, interval);
     ratatui::restore();
+    app.live.stop();
     if let Some(p) = app.pending.take() {
         // Never leave an unconfirmed ruleset behind.
         crate::rollback(&p.backup, p.fwd.as_ref())?;
@@ -61,7 +64,10 @@ struct App {
     dirty: bool,
     quit_armed: bool,
     tab: usize,
-    states: [TableState; 7],
+    states: [TableState; 8],
+    live: crate::live::Live,
+    /// Last time the counters behind tabs 2-6 were read
+    stats_at: Option<Instant>,
     existing: crate::existing::Existing,
     show_veth: bool,
     root: bool,
@@ -108,8 +114,10 @@ impl App {
             cfg,
             dirty: false,
             quit_armed: false,
-            tab: 0,
+            tab: if root { LIVE } else { 0 },
             states: Default::default(),
+            live: Default::default(),
+            stats_at: None,
             show_veth: false,
             root,
             last: Instant::now(),
@@ -201,6 +209,14 @@ impl App {
         }
         self.gws = sys::routes(true).unwrap_or_default();
 
+        self.live.poll(self.tab == LIVE);
+        // The other counters can be huge during a flood: keep Live fast by not reading them.
+        if self.tab == LIVE {
+            return;
+        }
+        let dt = self.stats_at.map_or(dt, |t| now.duration_since(t).as_secs_f64().max(0.05));
+        self.stats_at = Some(now);
+
         match nft::flows() {
             Ok(f) => {
                 for (i, o, c) in &f {
@@ -257,7 +273,7 @@ impl App {
             }
             self.inet = rows;
         }
-        self.hits = nft::rule_counters().unwrap_or_default();
+        self.hits = nft::rule_counters(crate::compile::TABLE).unwrap_or_default();
     }
 
     fn iface_rows(&self) -> Vec<IfRow<'_>> {
@@ -298,6 +314,7 @@ impl App {
             3 => self.rule_rows().len(),
             4 => self.cfg.nat.len(),
             EXISTING => crate::existing::report(&self.existing).len(),
+            LIVE => 0,
             _ if self.hosts_view => self.host_rows().len(),
             _ => self.conv_rows().len(),
         }
@@ -452,6 +469,13 @@ impl App {
             self.select(0);
             return Ok(false);
         }
+        if self.tab == LIVE {
+            if let Some(msg) = self.live.key(k.code) {
+                self.msg = msg.unwrap_or_default();
+                return Ok(false);
+            }
+        }
+        let before = self.tab;
         match k.code {
             KeyCode::Char('n') if self.pending.is_none() => self.open_new(),
             KeyCode::Char('E') | KeyCode::Char('+') if self.tab == 3 && self.pending.is_none() => self.open_exception(),
@@ -474,6 +498,7 @@ impl App {
             }
             KeyCode::Tab | KeyCode::Right => self.tab = (self.tab + 1) % TABS.len(),
             KeyCode::BackTab | KeyCode::Left => self.tab = (self.tab + TABS.len() - 1) % TABS.len(),
+            KeyCode::Char('0') => self.tab = LIVE,
             KeyCode::Char(c @ '1'..='7') => self.tab = c as usize - '1' as usize,
             KeyCode::Down | KeyCode::Char('j') => self.select(self.sel() as isize + 1),
             KeyCode::Up | KeyCode::Char('k') => self.select(self.sel() as isize - 1),
@@ -542,6 +567,9 @@ impl App {
             }
             _ => {}
         }
+        if self.tab != before {
+            self.refresh();
+        }
         Ok(false)
     }
 
@@ -563,6 +591,7 @@ impl App {
         };
         let state = match (&self.nft_err, self.root) {
             (_, false) => Span::styled("not root (read-only view)", Style::new().fg(Color::Yellow)),
+            _ if self.tab == LIVE => Span::raw(""),
             (Some(_), true) => Span::styled("stats table not loaded - press a to apply", Style::new().fg(Color::Yellow)),
             (None, true) => Span::styled("counters live", Style::new().fg(Color::Green)),
         };
@@ -581,29 +610,20 @@ impl App {
         ];
         f.render_widget(Paragraph::new(header), head);
         f.render_widget(
-            Tabs::new(TABS).select(self.tab).highlight_style(Style::new().fg(Color::Black).bg(Color::Cyan)),
+            Tabs::new(TABS).select((self.tab + 1) % TABS.len()).highlight_style(Style::new().fg(Color::Black).bg(Color::Cyan)),
             tabs,
         );
 
-        let n = self.row_count();
-        if self.sel() >= n && n > 0 {
-            self.states[self.tab].select(Some(n - 1));
+        if self.tab == LIVE {
+            self.live.draw(f, body, |ip| sys::ip_label(ip, &self.ifaces));
+        } else {
+            self.draw_table(f, body);
         }
-        let table = match self.tab {
-            0 => self.ifaces_table(),
-            1 => self.traffic_table(),
-            2 => self.ports_table(),
-            3 => self.rules_table(),
-            4 => self.nat_table(),
-            EXISTING => self.existing_table(),
-            _ if self.hosts_view => self.hosts_table(),
-            _ => self.conns_table(),
-        };
-        f.render_stateful_widget(table, body, &mut self.states[self.tab]);
 
         let help = match self.tab {
-            0 => "v show/hide veth  j/k move  1-5/Tab switch  n new rule  r refresh  q quit",
-            1 | 2 => "j/k move  1-5/Tab switch  r refresh  q quit",
+            LIVE => "↑↓ pick  c cage 10 min (again: 1h, 1d, 7d)  C cage its whole network  x let out  u undo  v unfold  0-7 switch  q quit",
+            0 => "v show/hide veth  j/k move  0-7/Tab switch  n new rule  r refresh  q quit",
+            1 | 2 => "j/k move  0-7/Tab switch  r refresh  q quit",
             3 => "n new rule  E exception  Enter edit  J/K reorder  t action/policy  e enable  x delete  s save  a apply  q quit",
             4 => "n new  Enter edit  J/K reorder  e enable  x delete  s save  a apply  q quit",
             EXISTING => "read-only view of ufw / iptables / other nftables chains   j/k scroll  r re-read  q quit",
@@ -624,6 +644,24 @@ impl App {
         if let Some(form) = &self.form {
             draw_form(f, form);
         }
+    }
+
+    fn draw_table(&mut self, f: &mut Frame, body: Rect) {
+        let n = self.row_count();
+        if self.sel() >= n && n > 0 {
+            self.states[self.tab].select(Some(n - 1));
+        }
+        let table = match self.tab {
+            0 => self.ifaces_table(),
+            1 => self.traffic_table(),
+            2 => self.ports_table(),
+            3 => self.rules_table(),
+            4 => self.nat_table(),
+            EXISTING => self.existing_table(),
+            _ if self.hosts_view => self.hosts_table(),
+            _ => self.conns_table(),
+        };
+        f.render_stateful_widget(table, body, &mut self.states[self.tab]);
     }
 
     fn block(&self, title: String) -> Block<'static> {

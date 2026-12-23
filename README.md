@@ -15,6 +15,7 @@ Talks straight to the kernel. No `nft` command needed.
 
 </div>
 
+- 🚨 **Built for bad days:** the Live screen shows who is flooding you, and one key puts them in the cage.
 - 👀 **See everything:** interfaces, throughput, ports, connections and hosts, with Docker networks shown by name.
 - 🎯 **Rules that read like you think:** first match wins, and any rule can have exceptions, which can have their own.
 - ⏪ **Hard to lock yourself out:** every apply rolls back after 30 seconds unless you confirm it.
@@ -31,7 +32,8 @@ cargo build --release --target x86_64-unknown-linux-musl
 sudo target/x86_64-unknown-linux-musl/release/gelu tui
 ```
 
-Press `a` to apply and start the counters, then `y` to keep the ruleset. The default config accepts everything.
+It opens on the Live screen, which works right away. For the counters on the other tabs, press `a` to apply
+and `y` to keep the ruleset. The default config accepts everything.
 
 **Needs:** a kernel with nf_tables, 5.2 or newer (for NAT in `inet` tables), `ip` (iproute2), and root for
 counters and applying.
@@ -46,7 +48,46 @@ least as new as the build host's.
 
 ## The tabs
 
-Switch with `1`–`7`, `Tab` or `→`.
+Switch with `0`–`7`, `Tab` or `→`.
+
+### 0 · Live
+
+What's getting in right now, who is sending it and which ports they're hitting. Here, 152 addresses in one
+network are flooding port 443. gelu folds crowded internet networks into one row, so the attack is at the top:
+
+![Live tab during a SYN flood](docs/images/live-flood.png)
+
+Pick the row and press `c`. The flood moves to the red graph, and everyone else carries on:
+
+![Live tab after caging the attacker](docs/images/live-caged.png)
+
+**Load** is the sender's biggest share of all traffic, packets or connection attempts. Red means a big share
+that also opens 200 or more connections per second.
+
+#### The cage
+
+The cage blocks an address for a while, and lets it out by itself.
+
+- **Instant:** no apply and no confirmation. `u` undoes it.
+- **Thorough:** it works in both directions and cuts connections that are already open.
+- **Cheap:** packets are dropped before connection tracking, so a caged flood can't fill that table.
+- **Safe:** it refuses to cage this machine, the default gateway, or anyone logged in over SSH.
+- **Separate:** applies and rollbacks don't touch it. A reboot or `gelu disable` empties it.
+
+`c` cages for 10 minutes; press it again for 1 hour, 1 day, then 7 days. `C` cages the whole /24 (or /64 for
+IPv6), which can include innocent neighbours. From the shell:
+
+```sh
+sudo gelu cage add 203.0.113.9 --for 1h
+sudo gelu cage add 198.51.100.0/24
+sudo gelu cage list
+sudo gelu cage free 203.0.113.9    # or `all`
+```
+
+> [!NOTE]
+> The cage can't help when a flood fills your internet link before it reaches this machine, or when it comes
+> from countless forged addresses. gelu warns you about the second case. For both, contact your provider or
+> use DDoS protection upstream.
 
 ### 1 · Interfaces
 
@@ -118,7 +159,7 @@ From the shell it works the same way:
 ```sh
 gelu show            # print the ruleset in nft syntax, change nothing
 sudo gelu apply      # load it; type `yes` within 30 s to keep it
-sudo gelu disable    # remove gelu's filter and NAT rules
+sudo gelu disable    # remove gelu's filter and NAT rules, and empty the cage
 sudo gelu uninstall  # remove the counters as well
 ```
 
@@ -167,6 +208,7 @@ These commands edit the config. Run `sudo gelu apply` to load it.
 | `gelu ifaces [--all]` | interfaces (`--all` includes veths) |
 | `gelu traffic` | internet and per-interface traffic |
 | `gelu gateway`, `gelu routes` | default gateway, routes |
+| `gelu cage list` | who is caged, for how long, and what was dropped |
 | `gelu ports` | packets per port |
 | `gelu conns [-f text]` | connections |
 | `gelu hosts` | totals per IP |
@@ -177,7 +219,8 @@ These commands edit the config. Run `sudo gelu apply` to load it.
 
 | Where | Keys |
 |---|---|
-| Everywhere | `1`–`7` / `Tab` switch · `j` `k` move · `n` new rule · `r` refresh · `s` save · `a` apply · `q` quit |
+| Everywhere | `0`–`7` / `Tab` switch · `j` `k` move · `n` new rule · `r` refresh · `s` save · `a` apply · `q` quit |
+| Live | `↑` `↓` pick · `c` cage, again for longer · `C` cage its network · `x` let out · `u` undo · `v` show every address |
 | Rules | `E` exception · `Enter` edit · `J` `K` reorder · `t` action/policy · `e` enable · `x` delete |
 | NAT | `n` new · `Enter` edit · `J` `K` reorder · `e` enable · `x` delete |
 | Connections | `h` hosts · `/` filter · `n` rule from the selected row |
@@ -188,10 +231,12 @@ type a name, wildcard or `!x` directly.
 
 ## How it works
 
-gelu programs the kernel's nf_tables engine over netlink and only owns two tables:
+gelu programs the kernel's nf_tables engine over netlink and only owns these tables:
 
 - **`inet gelu`** holds the filter and NAT rules, and is replaced as a whole on every apply.
 - **`inet gelu_stats_v2`** holds the counters. It never drops anything, and survives applies.
+- **`inet gelu_cage`** holds the cage. It exists once something has been caged.
+- **`inet gelu_live`** counts for the Live screen. It's loaded while the TUI is open and removed when you quit.
 
 It never flushes anyone else's rules. Config lives in `/etc/gelu/gelu.json`; change that with `--config` or
 `GELU_CONFIG`.

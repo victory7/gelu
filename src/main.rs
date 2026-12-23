@@ -1,6 +1,8 @@
+mod cage;
 mod compile;
 mod encode;
 mod existing;
+mod live;
 mod model;
 mod netlink;
 mod nft;
@@ -84,9 +86,12 @@ enum Cmd {
         #[arg(short, long)]
         yes: bool,
     },
-    /// Remove gelu's filter/NAT table (statistics table stays)
+    /// Block addresses for a while, right now, without an apply
+    #[command(subcommand)]
+    Cage(CageCmd),
+    /// Remove gelu's filter/NAT table and empty the cage (statistics table stays)
     Disable,
-    /// Remove both gelu tables (filter + statistics)
+    /// Remove everything gelu loaded into the kernel
     Uninstall,
     /// Interactive terminal UI
     Tui {
@@ -94,6 +99,21 @@ enum Cmd {
         #[arg(short, long, default_value_t = 1000)]
         interval: u64,
     },
+}
+
+#[derive(Subcommand)]
+enum CageCmd {
+    /// Who is in the cage, for how long, and what was dropped
+    List,
+    /// Cage an address, a /24 or an IPv6 /64:  gelu cage add 203.0.113.9 --for 1h
+    Add {
+        target: cage::Target,
+        /// 90s, 10m, 2h, 1d...
+        #[arg(long = "for", default_value = "10m", value_parser = cage::parse_duration)]
+        time: Duration,
+    },
+    /// Let an address out, or `all`
+    Free { target: String },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -272,20 +292,54 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Apply { timeout, yes } => apply(&Config::load(&path)?, timeout, yes),
+        Cmd::Cage(c) => cage_cmd(c),
         Cmd::Disable => {
             let had = nft::delete_table(compile::TABLE)?;
             println!("{}", if had { "gelu filter/NAT table removed" } else { "gelu table was not loaded" });
+            if cage::free_all()? {
+                println!("cage opened: everyone is out");
+            }
             Ok(())
         }
         Cmd::Uninstall => {
             nft::delete_table(compile::TABLE)?;
             nft::delete_table(compile::STATS)?;
             nft::delete_table(compile::LEGACY_STATS)?;
+            nft::delete_table(compile::LIVE)?;
+            cage::free_all()?;
             println!("gelu tables removed");
             Ok(())
         }
         Cmd::Tui { interval } => tui::run(path, Duration::from_millis(interval.max(200))),
     }
+}
+
+fn cage_cmd(c: CageCmd) -> Result<()> {
+    match c {
+        CageCmd::List => {
+            let all = cage::list()?;
+            if all.is_empty() {
+                println!("the cage is empty");
+                return Ok(());
+            }
+            println!("{:<44} {:<10} {:>12} {:>10}", "CAGED", "TIME LEFT", "DROPPED pkts", "DROPPED");
+            for c in all {
+                println!("{:<44} {:<10} {:>12} {:>10}", c.target, cage::human_duration(c.left), c.dropped.packets, human_bytes(c.dropped.bytes as f64));
+            }
+        }
+        CageCmd::Add { target, time } => {
+            cage::add(target, time)?;
+            println!("caged {target} for {} (let it out with `gelu cage free {target}`)", cage::human_duration(time));
+        }
+        CageCmd::Free { target } if target == "all" => {
+            println!("{}", if cage::free_all()? { "everyone is out" } else { "the cage is empty" });
+        }
+        CageCmd::Free { target } => {
+            let t: cage::Target = target.parse()?;
+            println!("{}", if cage::free(t)? { format!("{t} is out") } else { format!("{t} was not in the cage") });
+        }
+    }
+    Ok(())
 }
 
 fn edit(path: &Path, f: impl FnOnce(&mut Config) -> Result<()>) -> Result<Config> {
@@ -391,6 +445,9 @@ fn status(path: &Path) -> Result<()> {
             if s { "loaded" } else { "not loaded" }
         ),
         Err(_) => println!("kernel:     (run as root to see loaded tables)"),
+    }
+    if let Ok(c) = cage::list() {
+        println!("cage:       {}", if c.is_empty() { "empty".into() } else { format!("{} caged  - `gelu cage list`", c.len()) });
     }
     let cfg = Config::load(path)?;
     println!("config:     {}{}", path.display(), if path.exists() { "" } else { " (not created yet)" });
@@ -640,7 +697,7 @@ fn rule_cmd(path: &Path, c: RuleCmd) -> Result<()> {
     match c {
         RuleCmd::List => {
             let cfg = Config::load(path)?;
-            let hits = nft::rule_counters().ok();
+            let hits = nft::rule_counters(compile::TABLE).ok();
             print_rules(&cfg, hits.as_ref());
             if hits.is_none() {
                 println!("\n(hit counters need root and an applied ruleset)");
@@ -751,7 +808,7 @@ fn nat_cmd(path: &Path, c: NatCmd) -> Result<()> {
     match c {
         NatCmd::List => {
             let cfg = Config::load(path)?;
-            let hits = nft::rule_counters().ok();
+            let hits = nft::rule_counters(compile::TABLE).ok();
             for n in &cfg.nat {
                 println!(
                     "#{:<4} {:<10} {:<50} {:<22} {:>22}{}",

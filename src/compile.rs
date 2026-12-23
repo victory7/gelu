@@ -17,6 +17,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub const TABLE: &str = "gelu";
 pub const STATS: &str = "gelu_stats_v2";
 pub const LEGACY_STATS: &str = "gelu_stats";
+/// Temporary blocks. Separate from `gelu`, so applies and rollbacks never touch it.
+pub const CAGE: &str = "gelu_cage";
+/// Short-lived counters behind the Live screen.
+pub const LIVE: &str = "gelu_live";
 
 // Run after Docker's iptables-nft chains are registered at the standard priorities;
 // lower number = earlier.
@@ -25,6 +29,10 @@ const DNAT_PRIO: i32 = -110;
 const SNAT_PRIO: i32 = 90;
 // After conntrack (-200) so `ct direction` is known, before everything else.
 const COUNT_PRIO: i32 = -190;
+// Before conntrack (-200): caged packets must not cost a connection table entry, and the
+// live counters must still see a flood when that table is full.
+const CAGE_PRIO: i32 = -300;
+const LIVE_PRIO: i32 = -299;
 
 /// Interface names are fixed 16-byte fields in the kernel, including the final NUL.
 pub const IFNAME_LEN: usize = 16;
@@ -36,6 +44,9 @@ pub enum Field {
     Oif,
     Saddr(bool),
     Daddr(bool),
+    /// Address cut to its network: /24 for IPv4, /64 for IPv6
+    SaddrNet(bool),
+    DaddrNet(bool),
     L4proto,
     Sport,
     Dport,
@@ -47,7 +58,7 @@ impl Field {
     pub fn len(self) -> usize {
         match self {
             Field::Iif | Field::Oif => IFNAME_LEN,
-            Field::Saddr(v6) | Field::Daddr(v6) => if v6 { 16 } else { 4 },
+            Field::Saddr(v6) | Field::Daddr(v6) | Field::SaddrNet(v6) | Field::DaddrNet(v6) => if v6 { 16 } else { 4 },
             Field::Sport | Field::Dport => 2,
             Field::L4proto | Field::Icmpv6Type | Field::CtDirection => 1,
         }
@@ -60,6 +71,10 @@ impl Field {
             Field::Saddr(true) => "ip6 saddr",
             Field::Daddr(false) => "ip daddr",
             Field::Daddr(true) => "ip6 daddr",
+            Field::SaddrNet(false) => "ip saddr & 255.255.255.0",
+            Field::SaddrNet(true) => "ip6 saddr & ffff:ffff:ffff:ffff::",
+            Field::DaddrNet(false) => "ip daddr & 255.255.255.0",
+            Field::DaddrNet(true) => "ip6 daddr & ffff:ffff:ffff:ffff::",
             Field::L4proto => "meta l4proto",
             Field::Sport => "th sport",
             Field::Dport => "th dport",
@@ -89,6 +104,10 @@ impl Item {
 pub enum Expr {
     /// Field is (or with `neg`, is not) one of the items.
     Match { field: Field, neg: bool, items: Vec<Item> },
+    /// Field is an element of a named set.
+    InSet { field: Field, set: String },
+    /// A TCP connection attempt: SYN without ACK.
+    TcpSyn,
     CtEstablished,
     Counter,
     Log(String),
@@ -120,6 +139,8 @@ impl fmt::Display for Expr {
                     _ => write!(f, "{{ {} }}", items.iter().map(q).collect::<Vec<_>>().join(", ")),
                 }
             }
+            Expr::InSet { field, set } => write!(f, "{} @{set}", field.as_str()),
+            Expr::TcpSyn => write!(f, "tcp flags & (syn | ack) == syn"),
             Expr::CtEstablished => write!(f, "ct state established,related"),
             Expr::Counter => write!(f, "counter"),
             Expr::Log(p) => write!(f, "log prefix \"{p}\""),
@@ -217,6 +238,12 @@ fn split_neg(s: &str) -> (bool, &str) {
         Some(rest) => (true, rest.trim()),
         None => (false, s.trim()),
     }
+}
+
+fn ifname(name: &str) -> Vec<u8> {
+    let mut v = name.as_bytes().to_vec();
+    v.resize(IFNAME_LEN, 0);
+    v
 }
 
 fn iface_match(field: Field, s: &str) -> Result<Expr> {
@@ -469,6 +496,60 @@ pub fn stats_chains() -> Vec<KChain> {
         chain("cnt_in", "input", "port_in", "host_in", &[Field::Iif]),
         chain("cnt_out", "output", "port_out", "host_out", &[Field::Oif]),
         chain("cnt_fwd", "forward", "port_fwd", "flows", &[Field::Iif, Field::Oif]),
+    ]
+}
+
+/// Live screen counters. Entries vanish 20 s after the last packet, so a flood of forged
+/// addresses can only fill these briefly; the rule counters stay exact regardless.
+pub const LIVE_SETS: [StatSet; 6] = [
+    stat_set("src4", &[Field::Saddr(false)], LIVE_SIZE, LIVE_TIMEOUT),
+    stat_set("src6", &[Field::Saddr(true)], LIVE_SIZE, LIVE_TIMEOUT),
+    stat_set("syn4", &[Field::Saddr(false)], LIVE_SIZE, LIVE_TIMEOUT),
+    stat_set("syn6", &[Field::Saddr(true)], LIVE_SIZE, LIVE_TIMEOUT),
+    stat_set("target", PORT, LIVE_SIZE, LIVE_TIMEOUT),
+    stat_set("target_syn", PORT, LIVE_SIZE, LIVE_TIMEOUT),
+];
+/// The kernel re-walks a set from the start for every 32 KB it returns, so reading gets
+/// slower with the square of the size. This keeps a full set quick to read every second.
+pub const LIVE_SIZE: u32 = 16384;
+const LIVE_TIMEOUT: Option<u64> = Some(20 * 1000);
+
+/// Counts what arrives and gets past the cage. Never drops anything.
+pub fn live_chains() -> Vec<KChain> {
+    let update = |set: &str, key: &[Field]| Expr::Update { set: set.into(), key: key.to_vec() };
+    let count = |exprs| KRule { exprs, comment: None };
+    let syn = || vec![l4proto(&[TCP]), Expr::TcpSyn];
+    let with = |mut v: Vec<Expr>, e| {
+        v.push(e);
+        v
+    };
+    let lo = Expr::Match { field: Field::Iif, neg: false, items: vec![Item::one("lo", &ifname("lo"))] };
+    let rules = vec![
+        count(vec![lo, Expr::Accept]),
+        krule(vec![], [Expr::Counter], "in"),
+        krule(syn(), [Expr::Counter], "syn"),
+        count(vec![update("src4", &[Field::Saddr(false)])]),
+        count(vec![update("src6", &[Field::Saddr(true)])]),
+        count(vec![l4proto(&[TCP, UDP]), update("target", PORT)]),
+        count(with(syn(), update("syn4", &[Field::Saddr(false)]))),
+        count(with(syn(), update("syn6", &[Field::Saddr(true)]))),
+        count(with(syn(), update("target_syn", PORT))),
+    ];
+    vec![KChain { name: "arriving", nat: false, hook: "prerouting", prio: LIVE_PRIO, drop: false, rules }]
+}
+
+/// (set, IPv6, whole network) for each kind of cage entry.
+pub const CAGE_SETS: [(&str, bool, bool); 4] = [("ip4", false, false), ("net4", false, true), ("ip6", true, false), ("net6", true, true)];
+
+/// Nothing gets in from a caged address, and nothing gets out to it.
+pub fn cage_chains() -> Vec<KChain> {
+    let drop = |field, set: &str, tag| krule(vec![Expr::InSet { field, set: set.into() }], [Expr::Counter, Expr::Drop], tag);
+    let from = |(set, v6, net): (&str, bool, bool)| drop(if net { Field::SaddrNet(v6) } else { Field::Saddr(v6) }, set, "caged");
+    let to = |(set, v6, net): (&str, bool, bool)| drop(if net { Field::DaddrNet(v6) } else { Field::Daddr(v6) }, set, "caged-out");
+    let chain = |name, hook, rules| KChain { name, nat: false, hook, prio: CAGE_PRIO, drop: false, rules };
+    vec![
+        chain("arriving", "prerouting", CAGE_SETS.into_iter().map(from).chain(CAGE_SETS.into_iter().map(to)).collect()),
+        chain("leaving", "output", CAGE_SETS.into_iter().map(to).collect()),
     ]
 }
 
